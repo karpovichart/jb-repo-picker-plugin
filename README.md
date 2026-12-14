@@ -4,7 +4,7 @@ Attach and detach local PyCharm projects by repository, group, or saved preset. 
 
 ## Install
 
-In PyCharm, open **Settings → Plugins → Install Plugin from Disk** and choose the ZIP. Open **Tools → Select Repositories**, choose projects, and click **Apply**.
+Download `repository-picker.zip` from **Releases → Assets**. In PyCharm, open **Settings → Plugins → Install Plugin from Disk** and choose the ZIP. Open **Tools → Select Repositories**, choose projects, and click **Apply**.
 
 ## Build locally
 
@@ -16,13 +16,13 @@ The script uses `/Applications/PyCharm.app` on macOS by default. Pass a PyCharm 
 
 ## Publish a version
 
-Pushing a matching version tag builds a downloadable ZIP in GitHub Actions and publishes it to the repository’s GitHub Packages Maven registry as `io.github.karpovichart:repository-picker`.
+Pushing a matching version tag builds the ZIP, attaches it to the GitHub Release for that tag, and publishes it to the repository’s GitHub Packages Maven registry as `io.github.karpovichart:repository-picker`.
 
-For version 0.5.0, push tag `v0.5.0` once the commit with that version in `src/META-INF/plugin.xml` is on GitHub:
+Push a new tag once the commit with the corresponding version in `src/META-INF/plugin.xml` is on GitHub. Replace `X.Y.Z` with that version:
 
 ```bash
-git tag v0.5.0
-git push origin v0.5.0
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-The package file is `repository-picker-0.5.0.zip`. The workflow authenticates with the repository’s built-in `GITHUB_TOKEN`.
+The workflow authenticates with the repository’s built-in `GITHUB_TOKEN`.

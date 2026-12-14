@@ -63,6 +63,37 @@ jobs:
           if-no-files-found: error
           archive: false
 
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the built plugin ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: repository-picker.zip
+          path: build
+          skip-decompress: true
+
+      - name: Attach the ZIP to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          asset=build/repository-picker.zip
+          if assets=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name'); then
+            if ! grep -Fxq -- "${asset##*/}" <<< "$assets"; then
+              gh release upload "$GITHUB_REF_NAME" "$asset" --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" "$asset" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --generate-notes
+          fi
+
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
