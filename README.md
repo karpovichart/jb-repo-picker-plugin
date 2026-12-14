@@ -16,7 +16,7 @@ The script uses `/Applications/PyCharm.app` on macOS by default. Pass a PyCharm 
 
 ## Publish a version
 
-Pushes to `main`, pull requests to `main`, and manual workflow runs build a downloadable ZIP in GitHub Actions. Pushing a matching version tag also publishes the ZIP to the repository’s GitHub Packages Maven registry as `io.github.karpovichart:repository-picker`.
+Pushing a matching version tag builds a downloadable ZIP in GitHub Actions and publishes it to the repository’s GitHub Packages Maven registry as `io.github.karpovichart:repository-picker`.
 
 For version 0.5.0, push tag `v0.5.0` once the commit with that version in `src/META-INF/plugin.xml` is on GitHub:
 

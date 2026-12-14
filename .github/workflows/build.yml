@@ -1,12 +1,8 @@
 name: Build and publish Repository Picker
 
 on:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main]
     tags: ['v*']
-  workflow_dispatch:
 
 permissions:
   contents: read

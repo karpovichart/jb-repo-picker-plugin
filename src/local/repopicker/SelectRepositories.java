@@ -13,6 +13,7 @@ import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.openapi.ui.Messages;
+import com.intellij.ui.DocumentAdapter;
 
 import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
@@ -25,8 +26,10 @@ import javax.swing.JLabel;
 import javax.swing.JList;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
+import javax.swing.JTextField;
 import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
+import javax.swing.event.DocumentEvent;
 import java.awt.BorderLayout;
 import java.awt.Dimension;
 import java.awt.GridLayout;
@@ -45,6 +48,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -224,6 +228,16 @@ public final class SelectRepositories extends AnAction {
 
     private record Repository(Path root, Path moduleFile, Module attachedModule, String group) {}
 
+    static boolean matchesSearch(String path, String group, String query) {
+        String searchable = (path + " " + group).toLowerCase(Locale.ROOT);
+        for (String term : query.strip().toLowerCase(Locale.ROOT).split("\\s+")) {
+            if (!searchable.contains(term)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     enum PresetMode {
         REPLACE, ADD, REMOVE;
 
@@ -245,7 +259,8 @@ public final class SelectRepositories extends AnAction {
         private final DefaultListModel<RepositoryPresets.Preset> presetListModel = new DefaultListModel<>();
         private final JList<RepositoryPresets.Preset> presetList = new JList<>(presetListModel);
         private final JLabel presetStatus = new JLabel();
-        private JComponent firstRow;
+        private final JTextField search = new JTextField();
+        private final List<GroupRow> groupRows = new ArrayList<>();
 
         private RepositoryDialog(Project project, ModuleManager manager, Path projectRoot, List<Repository> repositories) {
             super(project);
@@ -271,14 +286,38 @@ public final class SelectRepositories extends AnAction {
             Group groups = new Group();
             selections.forEach((repository, checkbox) -> groups.add(repository.group(), checkbox));
             groups.children.forEach((name, group) -> addGroup(panel, name, group, 0));
-            firstRow = (JComponent) panel.getComponent(0);
             installArrowNavigation(panel);
             JScrollPane scroll = new JScrollPane(panel);
             scroll.setPreferredSize(new Dimension(500, Math.min(480, 26 * panel.getComponentCount() + 20)));
+
+            JLabel noMatches = new JLabel("No matching repositories");
+            noMatches.setVisible(false);
+            panel.add(noMatches);
+            search.getDocument().addDocumentListener(new DocumentAdapter() {
+                @Override
+                protected void textChanged(DocumentEvent event) {
+                    filterRepositories(search.getText(), noMatches);
+                }
+            });
+            JLabel searchLabel = new JLabel("Search repositories");
+            searchLabel.setLabelFor(search);
+            JPanel searchBar = new JPanel(new BorderLayout(8, 0));
+            searchBar.add(searchLabel, BorderLayout.WEST);
+            searchBar.add(search, BorderLayout.CENTER);
+            JPanel repositoryPane = new JPanel(new BorderLayout(0, 6));
+            repositoryPane.add(searchBar, BorderLayout.NORTH);
+            repositoryPane.add(scroll, BorderLayout.CENTER);
             JPanel content = new JPanel(new BorderLayout(12, 0));
             content.add(createPresetsPanel(), BorderLayout.WEST);
-            content.add(scroll, BorderLayout.CENTER);
+            content.add(repositoryPane, BorderLayout.CENTER);
             return content;
+        }
+
+        private void filterRepositories(String query, JLabel noMatches) {
+            selections.forEach((repository, checkbox) -> checkbox.setVisible(matchesSearch(
+                    repositoryKey(repository), repository.group(), query)));
+            groupRows.forEach(GroupRow::refresh);
+            noMatches.setVisible(selections.values().stream().noneMatch(JCheckBox::isVisible));
         }
 
         private JComponent createPresetsPanel() {
@@ -390,17 +429,20 @@ public final class SelectRepositories extends AnAction {
 
         @Override
         public JComponent getPreferredFocusedComponent() {
-            return firstRow;
+            return search;
         }
 
-        private static void installArrowNavigation(JPanel panel) {
-            int rowCount = panel.getComponentCount();
-            for (int index = 0; index < rowCount; index++) {
-                JComponent row = (JComponent) panel.getComponent(index);
-                JComponent previous = (JComponent) panel.getComponent(Math.max(0, index - 1));
-                JComponent next = (JComponent) panel.getComponent(Math.min(rowCount - 1, index + 1));
-                bindArrow(row, KeyEvent.VK_UP, "previousRepositoryRow", previous);
-                bindArrow(row, KeyEvent.VK_DOWN, "nextRepositoryRow", next);
+        private void installArrowNavigation(JPanel panel) {
+            List<JComponent> rows = new ArrayList<>();
+            for (var component : panel.getComponents()) {
+                rows.add((JComponent) component);
+            }
+            bindArrow(search, KeyEvent.VK_DOWN, "firstRepositoryRow", () -> focusRow(rows, -1, 1));
+            for (int index = 0; index < rows.size(); index++) {
+                int current = index;
+                JComponent row = rows.get(index);
+                bindArrow(row, KeyEvent.VK_UP, "previousRepositoryRow", () -> focusRow(rows, current, -1));
+                bindArrow(row, KeyEvent.VK_DOWN, "nextRepositoryRow", () -> focusRow(rows, current, 1));
                 row.addFocusListener(new FocusAdapter() {
                     @Override
                     public void focusGained(FocusEvent event) {
@@ -410,29 +452,43 @@ public final class SelectRepositories extends AnAction {
             }
         }
 
-        private static void bindArrow(JComponent row, int key, String action, JComponent target) {
+        static int nextVisibleRow(List<? extends JComponent> rows, int current, int direction) {
+            for (int index = current + direction; index >= 0 && index < rows.size(); index += direction) {
+                if (rows.get(index).isVisible()) {
+                    return index;
+                }
+            }
+            return -1;
+        }
+
+        private void focusRow(List<JComponent> rows, int current, int direction) {
+            int next = nextVisibleRow(rows, current, direction);
+            if (next >= 0) {
+                rows.get(next).requestFocusInWindow();
+            } else if (direction < 0) {
+                search.requestFocusInWindow();
+            }
+        }
+
+        private static void bindArrow(JComponent row, int key, String action, Runnable moveFocus) {
             row.getInputMap(JComponent.WHEN_FOCUSED).put(KeyStroke.getKeyStroke(key, 0), action);
             row.getActionMap().put(action, new AbstractAction() {
                 @Override
                 public void actionPerformed(ActionEvent event) {
-                    target.requestFocusInWindow();
+                    moveFocus.run();
                 }
             });
         }
 
-        private static void addGroup(JPanel panel, String name, Group tree, int indent) {
+        private void addGroup(JPanel panel, String name, Group tree, int indent) {
             JCheckBox group = new JCheckBox();
             group.setBorder(BorderFactory.createEmptyBorder(0, indent, 0, 0));
-            List<JCheckBox> members = tree.members;
-            Runnable updateGroup = () -> {
-                long selected = members.stream().filter(JCheckBox::isSelected).count();
-                group.setText(name + " (" + selected + "/" + members.size() + ")");
-                group.setSelected(selected == members.size());
-            };
+            GroupRow groupRow = new GroupRow(name, group, tree.members);
+            groupRows.add(groupRow);
             group.addActionListener(event -> {
                 boolean selected = group.isSelected();
-                members.forEach(member -> member.setSelected(selected));
-                updateGroup.run();
+                tree.members.stream().filter(JCheckBox::isVisible).forEach(member -> member.setSelected(selected));
+                groupRow.refresh();
             });
             panel.add(group);
             for (JCheckBox member : tree.direct) {
@@ -440,8 +496,18 @@ public final class SelectRepositories extends AnAction {
                 panel.add(member);
             }
             tree.children.forEach((child, subtree) -> addGroup(panel, child, subtree, indent + 20));
-            members.forEach(member -> member.addItemListener(event -> updateGroup.run()));
-            updateGroup.run();
+            tree.members.forEach(member -> member.addItemListener(event -> groupRow.refresh()));
+            groupRow.refresh();
+        }
+
+        private record GroupRow(String name, JCheckBox checkbox, List<JCheckBox> members) {
+            private void refresh() {
+                List<JCheckBox> visible = members.stream().filter(JCheckBox::isVisible).toList();
+                long selected = visible.stream().filter(JCheckBox::isSelected).count();
+                checkbox.setVisible(!visible.isEmpty());
+                checkbox.setText(name + " (" + selected + "/" + visible.size() + ")");
+                checkbox.setSelected(!visible.isEmpty() && selected == visible.size());
+            }
         }
 
         private static final class Group {
