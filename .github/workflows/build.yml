@@ -1,0 +1,107 @@
+name: Build and publish Repository Picker
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYCHARM_VERSION: '2026.3.1'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read plugin version
+        id: version
+        shell: bash
+        run: |
+          version=$(python3 -c 'from xml.etree import ElementTree as ET; print(ET.parse("src/META-INF/plugin.xml").getroot().findtext("version"))')
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid plugin version in plugin.xml"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::The tag must match the plugin.xml version: v$version"
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Download PyCharm SDK
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$RUNNER_TEMP/pycharm.tar.gz" \
+            "https://download.jetbrains.com/python/pycharm-${PYCHARM_VERSION}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/pycharm"
+          tar -xzf "$RUNNER_TEMP/pycharm.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/pycharm"
+
+      - name: Build and validate the plugin ZIP
+        shell: bash
+        run: |
+          JAVAC="$JAVA_HOME/bin/javac" bash build.sh "$RUNNER_TEMP/pycharm"
+          unzip -t build/repository-picker.zip
+
+      - name: Upload the plugin ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: build/repository-picker.zip
+          if-no-files-found: error
+          archive: false
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download the built plugin ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: repository-picker.zip
+          path: build
+          skip-decompress: true
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+          server-id: github
+          server-username-env-var: GITHUB_ACTOR
+          server-password-env-var: GITHUB_TOKEN
+
+      - name: Publish to GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLUGIN_VERSION: ${{ needs.build.outputs.version }}
+        shell: bash
+        run: |
+          mvn --batch-mode org.apache.maven.plugins:maven-deploy-plugin:3.2.0:deploy-file \
+            "-Durl=https://maven.pkg.github.com/${GITHUB_REPOSITORY,,}" \
+            -DrepositoryId=github \
+            -DgroupId=io.github.karpovichart \
+            -DartifactId=repository-picker \
+            "-Dversion=$PLUGIN_VERSION" \
+            -Dpackaging=zip \
+            -Dfile=build/repository-picker.zip
