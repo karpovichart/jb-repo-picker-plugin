@@ -16,6 +16,21 @@ public final class RepositoryLocations implements PersistentStateComponent<Repos
         public boolean configured;
         public List<String> scanFolders = new ArrayList<>();
         public List<String> explicitProjects = new ArrayList<>();
+        public List<DiscoveredProject> discoveredProjects = new ArrayList<>();
+    }
+
+    public static final class DiscoveredProject {
+        public String folder = "";
+        public String group = "";
+        public List<String> moduleFiles = new ArrayList<>();
+
+        public DiscoveredProject() {}
+
+        DiscoveredProject(Path folder, String group, List<Path> moduleFiles) {
+            this.folder = folder.toString();
+            this.group = group;
+            moduleFiles.stream().map(Path::toString).forEach(this.moduleFiles::add);
+        }
     }
 
     record Locations(List<Path> scanFolders, List<Path> explicitProjects) {}
@@ -42,10 +57,22 @@ public final class RepositoryLocations implements PersistentStateComponent<Repos
     void save(List<Path> scanFolders, List<Path> explicitProjects) {
         LocationState updated = new LocationState();
         updated.configured = true;
-        minimalScanFolders(scanFolders).stream().map(Path::toString).forEach(updated.scanFolders::add);
+        List<Path> roots = minimalScanFolders(scanFolders);
+        roots.stream().map(Path::toString).forEach(updated.scanFolders::add);
         explicitProjects.stream().map(RepositoryLocations::normalize).distinct().map(Path::toString)
                 .forEach(updated.explicitProjects::add);
+        state.discoveredProjects.stream()
+                .filter(project -> roots.stream().anyMatch(Path.of(project.folder)::startsWith))
+                .forEach(updated.discoveredProjects::add);
         state = updated;
+    }
+
+    List<DiscoveredProject> discoveredProjects() {
+        return List.copyOf(state.discoveredProjects);
+    }
+
+    void replaceDiscoveredProjects(List<DiscoveredProject> projects) {
+        state.discoveredProjects = new ArrayList<>(projects);
     }
 
     static List<Path> minimalScanFolders(List<Path> folders) {

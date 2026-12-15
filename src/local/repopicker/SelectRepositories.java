@@ -1,5 +1,7 @@
 package local.repopicker;
 
+import local.repopicker.RepositoryLocations.DiscoveredProject;
+
 import com.intellij.openapi.actionSystem.ActionUpdateThread;
 import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
@@ -92,7 +94,9 @@ public final class SelectRepositories extends AnAction {
             return;
         }
         Path projectPath = Path.of(project.getBasePath()).toAbsolutePath().normalize();
-        RepositoryLocations.Locations locations = project.getService(RepositoryLocations.class).locations(projectPath);
+        RepositoryLocations settings = project.getService(RepositoryLocations.class);
+        RepositoryLocations.Locations locations = settings.locations(projectPath);
+        List<DiscoveredProject> discovered = settings.discoveredProjects();
         ModuleManager manager = ModuleManager.getInstance(project);
         Map<Path, Module> attached = new LinkedHashMap<>();
         for (Module module : manager.getModules()) {
@@ -106,7 +110,7 @@ public final class SelectRepositories extends AnAction {
             }
         }
 
-        ProgressManager.getInstance().run(new Task.Backgroundable(project, "Finding Repositories", true) {
+        ProgressManager.getInstance().run(new Task.Backgroundable(project, "Loading Repository List", true) {
             private List<Repository> repositories = List.of();
             private Path projectRoot = projectPath;
             private IOException error;
@@ -115,7 +119,7 @@ public final class SelectRepositories extends AnAction {
             public void run(ProgressIndicator indicator) {
                 try {
                     projectRoot = projectPath.toRealPath();
-                    repositories = findRepositories(projectRoot, locations, attached, indicator);
+                    repositories = loadRepositories(projectRoot, discovered, locations.explicitProjects(), attached);
                 } catch (IOException failure) {
                     error = failure;
                 }
@@ -134,28 +138,42 @@ public final class SelectRepositories extends AnAction {
         });
     }
 
-    static List<Repository> findRepositories(Path projectRoot, RepositoryLocations.Locations locations,
-                                             Map<Path, Module> attached, ProgressIndicator indicator) throws IOException {
-        Map<Path, Repository> repositories = new LinkedHashMap<>();
-        for (Path scanFolder : RepositoryLocations.minimalScanFolders(locations.scanFolders())) {
+    static List<DiscoveredProject> scanFolders(Path projectRoot, List<Path> folders, ProgressIndicator indicator)
+            throws IOException {
+        List<DiscoveredProject> discovered = new ArrayList<>();
+        for (Path scanFolder : RepositoryLocations.minimalScanFolders(folders)) {
             if (Files.isDirectory(scanFolder)) {
-                scan(scanFolder, scanFolder, projectRoot, attached, indicator, repositories);
+                indicator.setText2(scanFolder.toString());
+                scan(scanFolder, scanFolder, projectRoot, indicator, discovered);
             }
         }
-        for (Path project : locations.explicitProjects()) {
-            indicator.checkCanceled();
+        return discovered;
+    }
+
+    static List<Repository> loadRepositories(Path projectRoot, List<DiscoveredProject> discovered,
+                                             List<Path> explicitProjects, Map<Path, Module> attached) throws IOException {
+        Map<Path, Repository> repositories = new LinkedHashMap<>();
+        for (DiscoveredProject entry : discovered) {
+            Path folder = Path.of(entry.folder);
+            if (!folder.equals(projectRoot) && Files.isDirectory(folder)) {
+                List<Path> modules = entry.moduleFiles.stream().map(Path::of).filter(Files::isRegularFile).toList();
+                repositories.put(folder, repository(projectRoot, folder, modules, attached, entry.group));
+            }
+        }
+        for (Path project : explicitProjects) {
             Path folder = RepositoryLocations.normalize(project);
             if (!folder.equals(projectRoot) && Files.isDirectory(folder) && !repositories.containsKey(folder)) {
                 String group = remoteGroup(folder).orElse("Individual Projects");
-                repositories.put(folder, repository(projectRoot, folder, existingModuleFiles(folder), attached, group));
+                repositories.put(folder, repository(projectRoot, folder, existingModuleFiles(folder), attached,
+                        group));
             }
         }
         return repositories.values().stream().sorted(Comparator.comparing(Repository::group)
                 .thenComparing(Repository::root)).toList();
     }
 
-    private static void scan(Path directory, Path scanRoot, Path projectRoot, Map<Path, Module> attached,
-                             ProgressIndicator indicator, Map<Path, Repository> repositories) throws IOException {
+    private static void scan(Path directory, Path scanRoot, Path projectRoot, ProgressIndicator indicator,
+                             List<DiscoveredProject> discovered) throws IOException {
         indicator.checkCanceled();
         if (!directory.equals(projectRoot)) {
             List<Path> modules = existingModuleFiles(directory);
@@ -164,7 +182,7 @@ public final class SelectRepositories extends AnAction {
                 String group = directory.equals(scanRoot) || scanRoot.equals(directory.getParent())
                         ? remoteGroup(directory).orElse("Ungrouped")
                         : scanRoot.relativize(directory.getParent()).toString().replace(File.separatorChar, '/');
-                repositories.put(directory, repository(projectRoot, directory, modules, attached, group));
+                discovered.add(new DiscoveredProject(directory, group, modules));
             }
         }
         List<Path> children;
@@ -173,7 +191,7 @@ public final class SelectRepositories extends AnAction {
                     .filter(path -> !Files.isSymbolicLink(path) && Files.isDirectory(path)).toList();
         }
         for (Path child : children) {
-            scan(child, scanRoot, projectRoot, attached, indicator, repositories);
+            scan(child, scanRoot, projectRoot, indicator, discovered);
         }
     }
 
@@ -349,7 +367,7 @@ public final class SelectRepositories extends AnAction {
             scroll.setPreferredSize(new Dimension(500, Math.min(480, 26 * panel.getComponentCount() + 20)));
 
             JLabel noMatches = new JLabel(selections.isEmpty()
-                    ? "No repositories found. Choose folders in Search Locations."
+                    ? "No repositories listed. Scan folders or add individual projects."
                     : "No matching repositories");
             noMatches.setVisible(selections.isEmpty());
             panel.add(noMatches);
@@ -366,7 +384,12 @@ public final class SelectRepositories extends AnAction {
             searchBar.add(search, BorderLayout.CENTER);
             JButton locations = new JButton("Search Locations…");
             locations.addActionListener(event -> editLocations());
-            searchBar.add(locations, BorderLayout.EAST);
+            JButton scan = new JButton("Scan Folders");
+            scan.addActionListener(event -> scanLocations());
+            JPanel searchActions = new JPanel(new GridLayout(1, 0, 4, 0));
+            searchActions.add(scan);
+            searchActions.add(locations);
+            searchBar.add(searchActions, BorderLayout.EAST);
             JPanel repositoryPane = new JPanel(new BorderLayout(0, 6));
             repositoryPane.add(searchBar, BorderLayout.NORTH);
             repositoryPane.add(scroll, BorderLayout.CENTER);
@@ -378,12 +401,44 @@ public final class SelectRepositories extends AnAction {
 
         private void editLocations() {
             if (new RepositoryLocationsDialog(project, projectRoot).showAndGet()) {
-                Map<Path, Boolean> previousSelection = new LinkedHashMap<>();
-                selections.forEach((repository, checkbox) ->
-                        previousSelection.put(repository.root(), checkbox.isSelected()));
-                close(CANCEL_EXIT_CODE);
-                ApplicationManager.getApplication().invokeLater(() -> openPicker(project, previousSelection));
+                reloadPicker();
             }
+        }
+
+        private void scanLocations() {
+            RepositoryLocations settings = project.getService(RepositoryLocations.class);
+            List<Path> folders = settings.locations(projectRoot).scanFolders();
+            ProgressManager.getInstance().run(new Task.Modal(project, "Scanning Repository Folders", true) {
+                private List<DiscoveredProject> discovered;
+                private IOException error;
+
+                @Override
+                public void run(ProgressIndicator indicator) {
+                    try {
+                        discovered = scanFolders(projectRoot, folders, indicator);
+                    } catch (IOException failure) {
+                        error = failure;
+                    }
+                }
+
+                @Override
+                public void onSuccess() {
+                    if (error != null) {
+                        Messages.showErrorDialog(project, error.getMessage(), "Could Not Scan Folders");
+                        return;
+                    }
+                    settings.replaceDiscoveredProjects(discovered);
+                    reloadPicker();
+                }
+            });
+        }
+
+        private void reloadPicker() {
+            Map<Path, Boolean> previousSelection = new LinkedHashMap<>();
+            selections.forEach((repository, checkbox) ->
+                    previousSelection.put(repository.root(), checkbox.isSelected()));
+            close(CANCEL_EXIT_CODE);
+            ApplicationManager.getApplication().invokeLater(() -> openPicker(project, previousSelection));
         }
 
         private void filterRepositories(String query, JLabel noMatches) {

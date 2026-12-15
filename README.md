@@ -8,7 +8,7 @@ Download `repository-picker.zip` from **Releases → Assets**. In PyCharm, open 
 
 Open **Search Locations** to choose folders to scan recursively or include individual project folders directly. The open folder is the default scan location. A scan folder covers its nested paths, so the picker only keeps the outermost scan folders. Locations are saved in the current project.
 
-Scanning finds Git repositories, folders with `pyproject.toml`, and projects with existing PyCharm modules. For a selected project without an `.iml` file, the picker stores the generated module in the current workspace’s `.idea/repository-picker` directory.
+Click **Scan Folders** to refresh the list of Git repositories, folders with `pyproject.toml`, and projects with existing PyCharm modules. The picker opens with the last scan results and any individual project folders. For a selected project without an `.iml` file, the picker stores the generated module in the current workspace’s `.idea/repository-picker` directory.
 
 ## Build locally
 
