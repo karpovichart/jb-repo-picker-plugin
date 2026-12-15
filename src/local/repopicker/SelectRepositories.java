@@ -165,14 +165,15 @@ public final class SelectRepositories extends AnAction {
                         ? remoteGroup(directory).orElse("Ungrouped")
                         : scanRoot.relativize(directory.getParent()).toString().replace(File.separatorChar, '/');
                 repositories.put(directory, repository(projectRoot, directory, modules, attached, group));
-                return;
             }
         }
+        List<Path> children;
         try (Stream<Path> directories = Files.list(directory)) {
-            for (Path child : directories.filter(path -> !Files.isSymbolicLink(path) && Files.isDirectory(path))
-                    .filter(path -> !path.getFileName().toString().startsWith(".")).toList()) {
-                scan(child, scanRoot, projectRoot, attached, indicator, repositories);
-            }
+            children = directories.filter(path -> !path.getFileName().toString().startsWith("."))
+                    .filter(path -> !Files.isSymbolicLink(path) && Files.isDirectory(path)).toList();
+        }
+        for (Path child : children) {
+            scan(child, scanRoot, projectRoot, attached, indicator, repositories);
         }
     }
 

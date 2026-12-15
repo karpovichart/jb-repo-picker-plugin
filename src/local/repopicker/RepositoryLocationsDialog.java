@@ -54,8 +54,8 @@ final class RepositoryLocationsDialog extends DialogWrapper {
         JList<Path> folders = new JList<>(model);
         JScrollPane scroll = new JScrollPane(folders);
         scroll.setPreferredSize(new Dimension(560, 105));
-        JButton add = new JButton("Add Folder…");
-        add.addActionListener(event -> chooseFolder(title, model, recursive));
+        JButton add = new JButton("Add Folders…");
+        add.addActionListener(event -> chooseFolders(title, model, recursive));
         JButton remove = new JButton("Remove");
         remove.setEnabled(false);
         folders.addListSelectionListener(event -> remove.setEnabled(!folders.isSelectionEmpty()));
@@ -80,21 +80,22 @@ final class RepositoryLocationsDialog extends DialogWrapper {
         return panel;
     }
 
-    private void chooseFolder(String title, DefaultListModel<Path> model, boolean recursive) {
-        var descriptor = FileChooserDescriptorFactory.createSingleFolderDescriptor().withTitle(title);
-        var folder = FileChooser.chooseFile(descriptor, project, null);
-        if (folder == null) {
-            return;
-        }
-        Path path = RepositoryLocations.normalize(folder.toNioPath());
+    private void chooseFolders(String title, DefaultListModel<Path> model, boolean recursive) {
+        var descriptor = FileChooserDescriptorFactory.createMultipleFoldersDescriptor().withTitle(title);
+        FileChooser.chooseFiles(descriptor, project, null, selected -> addFolders(model, recursive,
+                selected.stream().map(folder -> RepositoryLocations.normalize(folder.toNioPath())).toList()));
+    }
+
+    private void addFolders(DefaultListModel<Path> model, boolean recursive, List<Path> paths) {
         if (recursive) {
             List<Path> folders = new ArrayList<>(Collections.list(model.elements()));
-            folders.add(path);
+            folders.addAll(paths);
             List<Path> roots = RepositoryLocations.minimalScanFolders(folders);
             model.clear();
             roots.forEach(model::addElement);
-        } else if (!path.equals(projectRoot) && !model.contains(path)) {
-            model.addElement(path);
+        } else {
+            paths.stream().filter(path -> !path.equals(projectRoot) && !model.contains(path))
+                    .forEach(model::addElement);
         }
     }
 
