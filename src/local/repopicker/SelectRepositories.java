@@ -3,6 +3,7 @@ package local.repopicker;
 import com.intellij.openapi.actionSystem.ActionUpdateThread;
 import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.WriteAction;
 import com.intellij.openapi.module.ModifiableModuleModel;
 import com.intellij.openapi.module.Module;
@@ -83,8 +84,15 @@ public final class SelectRepositories extends AnAction {
         if (project == null || project.getBasePath() == null) {
             return;
         }
+        openPicker(project, Map.of());
+    }
 
-        Path projectPath = Path.of(project.getBasePath());
+    private static void openPicker(Project project, Map<Path, Boolean> previousSelection) {
+        if (project.isDisposed() || project.getBasePath() == null) {
+            return;
+        }
+        Path projectPath = Path.of(project.getBasePath()).toAbsolutePath().normalize();
+        RepositoryLocations.Locations locations = project.getService(RepositoryLocations.class).locations(projectPath);
         ModuleManager manager = ModuleManager.getInstance(project);
         Map<Path, Module> attached = new LinkedHashMap<>();
         for (Module module : manager.getModules()) {
@@ -100,14 +108,14 @@ public final class SelectRepositories extends AnAction {
 
         ProgressManager.getInstance().run(new Task.Backgroundable(project, "Finding Repositories", true) {
             private List<Repository> repositories = List.of();
-            private Path projectRoot;
+            private Path projectRoot = projectPath;
             private IOException error;
 
             @Override
             public void run(ProgressIndicator indicator) {
                 try {
                     projectRoot = projectPath.toRealPath();
-                    repositories = findRepositories(projectRoot, attached, indicator);
+                    repositories = findRepositories(projectRoot, locations, attached, indicator);
                 } catch (IOException failure) {
                     error = failure;
                 }
@@ -120,64 +128,70 @@ public final class SelectRepositories extends AnAction {
                 }
                 if (error != null) {
                     Messages.showErrorDialog(project, error.getMessage(), "Could Not List Repositories");
-                } else if (repositories.isEmpty()) {
-                    Messages.showInfoMessage(project, "No local Git repositories or Python projects were found.",
-                            "Select Repositories");
-                } else {
-                    new RepositoryDialog(project, manager, projectRoot, repositories).show();
                 }
+                new RepositoryDialog(project, manager, projectRoot, repositories, previousSelection).show();
             }
         });
     }
 
-    static List<Repository> findRepositories(Path projectRoot, Map<Path, Module> attached,
-                                             ProgressIndicator indicator) throws IOException {
-        Path projectsDirectory = projectRoot.getParent();
-        if (projectsDirectory == null) {
-            projectsDirectory = projectRoot;
+    static List<Repository> findRepositories(Path projectRoot, RepositoryLocations.Locations locations,
+                                             Map<Path, Module> attached, ProgressIndicator indicator) throws IOException {
+        Map<Path, Repository> repositories = new LinkedHashMap<>();
+        for (Path scanFolder : RepositoryLocations.minimalScanFolders(locations.scanFolders())) {
+            if (Files.isDirectory(scanFolder)) {
+                scan(scanFolder, scanFolder, projectRoot, attached, indicator, repositories);
+            }
         }
-
-        List<Repository> repositories = new ArrayList<>();
-        scan(projectsDirectory, projectsDirectory, projectRoot, attached, indicator, repositories);
-        return repositories.stream().sorted(Comparator.comparing(Repository::group)
+        for (Path project : locations.explicitProjects()) {
+            indicator.checkCanceled();
+            Path folder = RepositoryLocations.normalize(project);
+            if (!folder.equals(projectRoot) && Files.isDirectory(folder) && !repositories.containsKey(folder)) {
+                String group = remoteGroup(folder).orElse("Individual Projects");
+                repositories.put(folder, repository(projectRoot, folder, existingModuleFiles(folder), attached, group));
+            }
+        }
+        return repositories.values().stream().sorted(Comparator.comparing(Repository::group)
                 .thenComparing(Repository::root)).toList();
     }
 
-    private static void scan(Path directory, Path projectsDirectory, Path projectRoot, Map<Path, Module> attached,
-                             ProgressIndicator indicator, List<Repository> repositories) throws IOException {
+    private static void scan(Path directory, Path scanRoot, Path projectRoot, Map<Path, Module> attached,
+                             ProgressIndicator indicator, Map<Path, Repository> repositories) throws IOException {
         indicator.checkCanceled();
-        if (!directory.equals(projectRoot) && !directory.equals(projectsDirectory)) {
+        if (!directory.equals(projectRoot)) {
             List<Path> modules = existingModuleFiles(directory);
             if (Files.exists(directory.resolve(".git")) || Files.isRegularFile(directory.resolve("pyproject.toml"))
                     || !modules.isEmpty()) {
-                Path groupRoot = directory.startsWith(projectRoot) ? projectRoot : projectsDirectory;
-                Path parent = directory.getParent();
-                String group = groupRoot.equals(parent)
+                String group = directory.equals(scanRoot) || scanRoot.equals(directory.getParent())
                         ? remoteGroup(directory).orElse("Ungrouped")
-                        : groupRoot.relativize(parent).toString().replace(File.separatorChar, '/');
-                Path generatedModule = generatedModuleFile(projectRoot, directory);
-                Set<Module> attachedModules = new LinkedHashSet<>();
-                for (Path module : modules) {
-                    if (attached.containsKey(module)) {
-                        attachedModules.add(attached.get(module));
-                    }
-                }
-                if (attached.containsKey(generatedModule)) {
-                    attachedModules.add(attached.get(generatedModule));
-                }
-                if (attached.containsKey(directory)) {
-                    attachedModules.add(attached.get(directory));
-                }
-                repositories.add(new Repository(directory, modules, generatedModule, List.copyOf(attachedModules), group));
+                        : scanRoot.relativize(directory.getParent()).toString().replace(File.separatorChar, '/');
+                repositories.put(directory, repository(projectRoot, directory, modules, attached, group));
                 return;
             }
         }
         try (Stream<Path> directories = Files.list(directory)) {
             for (Path child : directories.filter(path -> !Files.isSymbolicLink(path) && Files.isDirectory(path))
                     .filter(path -> !path.getFileName().toString().startsWith(".")).toList()) {
-                scan(child, projectsDirectory, projectRoot, attached, indicator, repositories);
+                scan(child, scanRoot, projectRoot, attached, indicator, repositories);
             }
         }
+    }
+
+    private static Repository repository(Path projectRoot, Path directory, List<Path> modules,
+                                         Map<Path, Module> attached, String group) {
+        Path generatedModule = generatedModuleFile(projectRoot, directory);
+        Set<Module> attachedModules = new LinkedHashSet<>();
+        for (Path module : modules) {
+            if (attached.containsKey(module)) {
+                attachedModules.add(attached.get(module));
+            }
+        }
+        if (attached.containsKey(generatedModule)) {
+            attachedModules.add(attached.get(generatedModule));
+        }
+        if (attached.containsKey(directory)) {
+            attachedModules.add(attached.get(directory));
+        }
+        return new Repository(directory, modules, generatedModule, List.copyOf(attachedModules), group);
     }
 
     private static List<Path> existingModuleFiles(Path directory) throws IOException {
@@ -193,11 +207,16 @@ public final class SelectRepositories extends AnAction {
     }
 
     private static Path generatedModuleFile(Path projectRoot, Path repository) {
-        String path = projectRoot.relativize(repository).toString();
-        String name = repository.getFileName().toString();
+        String path = repositoryKey(projectRoot, repository);
+        String name = repository.getFileName() == null ? "repository" : repository.getFileName().toString();
         name = name.substring(0, Math.min(60, name.length()));
         String id = UUID.nameUUIDFromBytes(path.getBytes(StandardCharsets.UTF_8)).toString().substring(0, 12);
         return projectRoot.resolve(".idea/repository-picker").resolve(name + "-" + id + ".iml");
+    }
+
+    private static String repositoryKey(Path projectRoot, Path repository) {
+        return (projectRoot.getRoot().equals(repository.getRoot()) ? projectRoot.relativize(repository) : repository)
+                .toString();
     }
 
     private static Optional<String> remoteGroup(Path directory) {
@@ -298,7 +317,8 @@ public final class SelectRepositories extends AnAction {
         private final JTextField search = new JTextField();
         private final List<GroupRow> groupRows = new ArrayList<>();
 
-        private RepositoryDialog(Project project, ModuleManager manager, Path projectRoot, List<Repository> repositories) {
+        private RepositoryDialog(Project project, ModuleManager manager, Path projectRoot, List<Repository> repositories,
+                                 Map<Path, Boolean> previousSelection) {
             super(project);
             this.project = project;
             this.manager = manager;
@@ -307,8 +327,9 @@ public final class SelectRepositories extends AnAction {
             setTitle("Select Repositories");
             setOKButtonText("Apply");
             for (Repository repository : repositories) {
-                JCheckBox checkbox = new JCheckBox(repository.root().getFileName().toString(),
-                        repository.isAttached());
+                Path name = repository.root().getFileName();
+                JCheckBox checkbox = new JCheckBox(name == null ? repository.root().toString() : name.toString(),
+                        previousSelection.getOrDefault(repository.root(), repository.isAttached()));
                 checkbox.setToolTipText(repository.root().toString());
                 selections.put(repository, checkbox);
             }
@@ -326,8 +347,10 @@ public final class SelectRepositories extends AnAction {
             JScrollPane scroll = new JScrollPane(panel);
             scroll.setPreferredSize(new Dimension(500, Math.min(480, 26 * panel.getComponentCount() + 20)));
 
-            JLabel noMatches = new JLabel("No matching repositories");
-            noMatches.setVisible(false);
+            JLabel noMatches = new JLabel(selections.isEmpty()
+                    ? "No repositories found. Choose folders in Search Locations."
+                    : "No matching repositories");
+            noMatches.setVisible(selections.isEmpty());
             panel.add(noMatches);
             search.getDocument().addDocumentListener(new DocumentAdapter() {
                 @Override
@@ -340,6 +363,9 @@ public final class SelectRepositories extends AnAction {
             JPanel searchBar = new JPanel(new BorderLayout(8, 0));
             searchBar.add(searchLabel, BorderLayout.WEST);
             searchBar.add(search, BorderLayout.CENTER);
+            JButton locations = new JButton("Search Locations…");
+            locations.addActionListener(event -> editLocations());
+            searchBar.add(locations, BorderLayout.EAST);
             JPanel repositoryPane = new JPanel(new BorderLayout(0, 6));
             repositoryPane.add(searchBar, BorderLayout.NORTH);
             repositoryPane.add(scroll, BorderLayout.CENTER);
@@ -347,6 +373,16 @@ public final class SelectRepositories extends AnAction {
             content.add(createPresetsPanel(), BorderLayout.WEST);
             content.add(repositoryPane, BorderLayout.CENTER);
             return content;
+        }
+
+        private void editLocations() {
+            if (new RepositoryLocationsDialog(project, projectRoot).showAndGet()) {
+                Map<Path, Boolean> previousSelection = new LinkedHashMap<>();
+                selections.forEach((repository, checkbox) ->
+                        previousSelection.put(repository.root(), checkbox.isSelected()));
+                close(CANCEL_EXIT_CODE);
+                ApplicationManager.getApplication().invokeLater(() -> openPicker(project, previousSelection));
+            }
         }
 
         private void filterRepositories(String query, JLabel noMatches) {
@@ -460,7 +496,7 @@ public final class SelectRepositories extends AnAction {
         }
 
         private String repositoryKey(Repository repository) {
-            return projectRoot.relativize(repository.root()).toString();
+            return SelectRepositories.repositoryKey(projectRoot, repository.root());
         }
 
         @Override
