@@ -6,6 +6,8 @@ Attach and detach local PyCharm projects by repository, group, or saved preset. 
 
 Download `repository-picker.zip` from **Releases → Assets**. In PyCharm, open **Settings → Plugins → Install Plugin from Disk** and choose the ZIP. Open **Tools → Select Repositories**, choose projects, and click **Apply**.
 
+The picker searches inside the open folder and alongside it. It finds Git repositories, folders with `pyproject.toml`, and projects with existing PyCharm modules. For projects without an `.iml` file, the picker stores the generated module in the current workspace’s `.idea/repository-picker` directory.
+
 ## Build locally
 
 ```bash

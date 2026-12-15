@@ -11,8 +11,12 @@ import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.roots.ModifiableRootModel;
+import com.intellij.openapi.roots.ModuleRootManager;
+import com.intellij.openapi.roots.impl.ModifiableModelCommitter;
 import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.vfs.VfsUtilCore;
 import com.intellij.ui.DocumentAdapter;
 
 import javax.swing.AbstractAction;
@@ -37,6 +41,7 @@ import java.awt.event.ActionEvent;
 import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
 import java.awt.event.KeyEvent;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -52,6 +57,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -86,6 +92,10 @@ public final class SelectRepositories extends AnAction {
             if (moduleFile != null && !moduleFile.isBlank()) {
                 attached.put(Path.of(moduleFile).toAbsolutePath().normalize(), module);
             }
+            var contentRoots = ModuleRootManager.getInstance(module).getContentRoots();
+            if (contentRoots.length == 1 && contentRoots[0].isInLocalFileSystem()) {
+                attached.putIfAbsent(contentRoots[0].toNioPath().toAbsolutePath().normalize(), module);
+            }
         }
 
         ProgressManager.getInstance().run(new Task.Backgroundable(project, "Finding Repositories", true) {
@@ -111,7 +121,7 @@ public final class SelectRepositories extends AnAction {
                 if (error != null) {
                     Messages.showErrorDialog(project, error.getMessage(), "Could Not List Repositories");
                 } else if (repositories.isEmpty()) {
-                    Messages.showInfoMessage(project, "No projects with a single .idea/*.iml file were found.",
+                    Messages.showInfoMessage(project, "No local Git repositories or Python projects were found.",
                             "Select Repositories");
                 } else {
                     new RepositoryDialog(project, manager, projectRoot, repositories).show();
@@ -120,11 +130,11 @@ public final class SelectRepositories extends AnAction {
         });
     }
 
-    private static List<Repository> findRepositories(Path projectRoot, Map<Path, Module> attached,
-                                                     ProgressIndicator indicator) throws IOException {
+    static List<Repository> findRepositories(Path projectRoot, Map<Path, Module> attached,
+                                             ProgressIndicator indicator) throws IOException {
         Path projectsDirectory = projectRoot.getParent();
         if (projectsDirectory == null) {
-            return List.of();
+            projectsDirectory = projectRoot;
         }
 
         List<Repository> repositories = new ArrayList<>();
@@ -136,28 +146,29 @@ public final class SelectRepositories extends AnAction {
     private static void scan(Path directory, Path projectsDirectory, Path projectRoot, Map<Path, Module> attached,
                              ProgressIndicator indicator, List<Repository> repositories) throws IOException {
         indicator.checkCanceled();
-        if (directory.equals(projectRoot)) {
-            return;
-        }
-        if (!directory.equals(projectsDirectory)) {
-            Path idea = directory.resolve(".idea");
-            if (Files.isDirectory(idea)) {
-                try (Stream<Path> files = Files.list(idea)) {
-                    List<Path> modules = files.filter(Files::isRegularFile)
-                            .filter(path -> !Files.isSymbolicLink(path) && path.toString().endsWith(".iml"))
-                            .limit(2).toList();
-                    if (modules.size() == 1) {
-                        Path module = modules.getFirst();
-                        Path parent = directory.getParent();
-                        String group = projectsDirectory.equals(parent)
-                                ? remoteGroup(directory).orElse("Ungrouped")
-                                : projectsDirectory.relativize(parent).toString();
-                        repositories.add(new Repository(directory, module, attached.get(module), group));
+        if (!directory.equals(projectRoot) && !directory.equals(projectsDirectory)) {
+            List<Path> modules = existingModuleFiles(directory);
+            if (Files.exists(directory.resolve(".git")) || Files.isRegularFile(directory.resolve("pyproject.toml"))
+                    || !modules.isEmpty()) {
+                Path groupRoot = directory.startsWith(projectRoot) ? projectRoot : projectsDirectory;
+                Path parent = directory.getParent();
+                String group = groupRoot.equals(parent)
+                        ? remoteGroup(directory).orElse("Ungrouped")
+                        : groupRoot.relativize(parent).toString().replace(File.separatorChar, '/');
+                Path generatedModule = generatedModuleFile(projectRoot, directory);
+                Set<Module> attachedModules = new LinkedHashSet<>();
+                for (Path module : modules) {
+                    if (attached.containsKey(module)) {
+                        attachedModules.add(attached.get(module));
                     }
                 }
-                return;
-            }
-            if (Files.exists(directory.resolve(".git"))) {
+                if (attached.containsKey(generatedModule)) {
+                    attachedModules.add(attached.get(generatedModule));
+                }
+                if (attached.containsKey(directory)) {
+                    attachedModules.add(attached.get(directory));
+                }
+                repositories.add(new Repository(directory, modules, generatedModule, List.copyOf(attachedModules), group));
                 return;
             }
         }
@@ -167,6 +178,26 @@ public final class SelectRepositories extends AnAction {
                 scan(child, projectsDirectory, projectRoot, attached, indicator, repositories);
             }
         }
+    }
+
+    private static List<Path> existingModuleFiles(Path directory) throws IOException {
+        Path idea = directory.resolve(".idea");
+        if (!Files.isDirectory(idea) || Files.isSymbolicLink(idea)) {
+            return List.of();
+        }
+        try (Stream<Path> files = Files.list(idea)) {
+            return files.filter(Files::isRegularFile)
+                    .filter(path -> !Files.isSymbolicLink(path) && path.toString().endsWith(".iml"))
+                    .sorted().toList();
+        }
+    }
+
+    private static Path generatedModuleFile(Path projectRoot, Path repository) {
+        String path = projectRoot.relativize(repository).toString();
+        String name = repository.getFileName().toString();
+        name = name.substring(0, Math.min(60, name.length()));
+        String id = UUID.nameUUIDFromBytes(path.getBytes(StandardCharsets.UTF_8)).toString().substring(0, 12);
+        return projectRoot.resolve(".idea/repository-picker").resolve(name + "-" + id + ".iml");
     }
 
     private static Optional<String> remoteGroup(Path directory) {
@@ -226,7 +257,12 @@ public final class SelectRepositories extends AnAction {
         return Optional.of(host + "/" + relativePath.substring(0, separator));
     }
 
-    private record Repository(Path root, Path moduleFile, Module attachedModule, String group) {}
+    record Repository(Path root, List<Path> moduleFiles, Path generatedModuleFile,
+                      List<Module> attachedModules, String group) {
+        boolean isAttached() {
+            return !attachedModules.isEmpty();
+        }
+    }
 
     static boolean matchesSearch(String path, String group, String query) {
         String searchable = (path + " " + group).toLowerCase(Locale.ROOT);
@@ -272,7 +308,7 @@ public final class SelectRepositories extends AnAction {
             setOKButtonText("Apply");
             for (Repository repository : repositories) {
                 JCheckBox checkbox = new JCheckBox(repository.root().getFileName().toString(),
-                        repository.attachedModule() != null);
+                        repository.isAttached());
                 checkbox.setToolTipText(repository.root().toString());
                 selections.put(repository, checkbox);
             }
@@ -530,7 +566,7 @@ public final class SelectRepositories extends AnAction {
         @Override
         protected void doOKAction() {
             List<Repository> changes = selections.entrySet().stream()
-                    .filter(entry -> entry.getValue().isSelected() != (entry.getKey().attachedModule() != null))
+                    .filter(entry -> entry.getValue().isSelected() != entry.getKey().isAttached())
                     .map(Map.Entry::getKey)
                     .toList();
             if (!changes.isEmpty()) {
@@ -547,22 +583,49 @@ public final class SelectRepositories extends AnAction {
 
         private void applyChanges(List<Repository> changes) throws Exception {
             ModifiableModuleModel model = manager.getModifiableModel();
+            List<ModifiableRootModel> roots = new ArrayList<>();
             boolean committed = false;
             try {
                 for (Repository repository : changes) {
-                    if (repository.attachedModule() == null) {
-                        model.loadModule(repository.moduleFile());
-                    } else {
-                        model.disposeModule(repository.attachedModule());
+                    repository.attachedModules().forEach(model::disposeModule);
+                }
+                for (Repository repository : changes) {
+                    if (!repository.isAttached()) {
+                        loadRepository(model, roots, repository);
                     }
                 }
-                model.commit();
+                if (roots.isEmpty()) {
+                    model.commit();
+                } else {
+                    ModifiableModelCommitter.multiCommit(roots.toArray(ModifiableRootModel[]::new), model);
+                }
                 committed = true;
             } finally {
                 if (!committed) {
+                    roots.stream().filter(root -> !root.isDisposed()).forEach(ModifiableRootModel::dispose);
                     model.dispose();
                 }
             }
+        }
+
+        private static void loadRepository(ModifiableModuleModel model, List<ModifiableRootModel> roots,
+                                           Repository repository) throws Exception {
+            if (!repository.moduleFiles().isEmpty()) {
+                for (Path moduleFile : repository.moduleFiles()) {
+                    model.loadModule(moduleFile);
+                }
+                return;
+            }
+            Path moduleFile = repository.generatedModuleFile();
+            if (Files.isRegularFile(moduleFile)) {
+                model.loadModule(moduleFile);
+                return;
+            }
+            Module module = model.newModule(moduleFile, "PYTHON_MODULE");
+            ModifiableRootModel root = ModuleRootManager.getInstance(module).getModifiableModel();
+            roots.add(root);
+            root.addContentEntry(VfsUtilCore.pathToUrl(repository.root().toString()));
+            root.inheritSdk();
         }
     }
 }
